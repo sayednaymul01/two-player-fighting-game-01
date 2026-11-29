@@ -1,149 +1,82 @@
-// audio.js — every sound is synthesized with WebAudio. No audio files ship.
-// A tiny helper builds short bursts: a filtered noise hit, a sine thump,
-// or a square blip. The audio context is created lazily on the first
-// user gesture, because browsers block sound before one.
+// Neon Ronin — Dojo Clash: every sound is synthesized with WebAudio.
+// No audio files ship with the game: a short oscillator burst plus a noise
+// burst, shaped by an envelope, is a punch, a block, a bell or a KO boom.
+'use strict';
 
-(function () {
-  'use strict';
+const AudioFX = {
+  ctx: null,
+  muted: false,
+  _noise: null,
+};
 
-  var ctx = null;
-  var master = null;
-  var muted = false;
-
-  function ensure() {
-    if (ctx) {
-      if (ctx.state === 'suspended') ctx.resume();
-      return true;
-    }
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return false;
-    ctx = new AC();
-    master = ctx.createGain();
-    master.gain.value = 0.35;
-    master.connect(ctx.destination);
-    return true;
+/** Create the context on first user gesture; browsers block it before then. */
+AudioFX.ensure = function () {
+  if (this.ctx) {
+    if (this.ctx.state === 'suspended') this.ctx.resume();
+    return;
   }
-
-  function unlock() {
-    ensure();
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    this.ctx = new AC();
+    const len = this.ctx.sampleRate;
+    this._noise = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = this._noise.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  } catch (e) {
+    this.ctx = null;
   }
+};
 
-  window.addEventListener('keydown', unlock, { once: false });
-  window.addEventListener('mousedown', unlock, { once: false });
+/** One tone: frequency slides from `from` to `to` over `dur` seconds. */
+AudioFX.tone = function (from, to, dur, type, gain) {
+  if (!this.ctx || this.muted) return;
+  const t = this.ctx.currentTime;
+  const osc = this.ctx.createOscillator();
+  const amp = this.ctx.createGain();
+  osc.type = type || 'square';
+  osc.frequency.setValueAtTime(from, t);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(1, to), t + dur);
+  amp.gain.setValueAtTime(gain || 0.12, t);
+  amp.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  osc.connect(amp).connect(this.ctx.destination);
+  osc.start(t);
+  osc.stop(t + dur + 0.02);
+};
 
-  function toggleMute() {
-    muted = !muted;
-    if (master) master.gain.value = muted ? 0 : 0.35;
-    return muted;
+/** Filtered noise burst, for impacts and whooshes. */
+AudioFX.noise = function (dur, freq, gain) {
+  if (!this.ctx || this.muted || !this._noise) return;
+  const t = this.ctx.currentTime;
+  const src = this.ctx.createBufferSource();
+  src.buffer = this._noise;
+  const filter = this.ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = freq || 1200;
+  const amp = this.ctx.createGain();
+  amp.gain.setValueAtTime(gain || 0.15, t);
+  amp.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  src.connect(filter).connect(amp).connect(this.ctx.destination);
+  src.start(t);
+  src.stop(t + dur + 0.02);
+};
+
+AudioFX.play = function (name) {
+  if (!this.ctx || this.muted) return;
+  switch (name) {
+    case 'punch': this.tone(180, 70, 0.09, 'square', 0.16); this.noise(0.07, 900, 0.12); break;
+    case 'kick': this.tone(120, 45, 0.14, 'square', 0.2); this.noise(0.1, 700, 0.16); break;
+    case 'block': this.tone(900, 700, 0.06, 'triangle', 0.12); break;
+    case 'jump': this.tone(300, 620, 0.12, 'sine', 0.07); break;
+    case 'special': this.tone(200, 900, 0.22, 'sawtooth', 0.12); this.noise(0.2, 2400, 0.1); break;
+    case 'hit': this.noise(0.08, 1500, 0.14); break;
+    case 'ko': this.tone(90, 28, 0.6, 'sawtooth', 0.28); this.noise(0.5, 500, 0.25); break;
+    case 'bell': this.tone(1240, 1240, 0.5, 'sine', 0.14); this.tone(1860, 1860, 0.4, 'sine', 0.07); break;
+    case 'round': this.tone(660, 660, 0.18, 'triangle', 0.12); break;
+    default: break;
   }
+};
 
-  function isMuted() {
-    return muted;
-  }
-
-  // A short noise burst through a low-pass filter: punches, blocks, steps.
-  function noiseBurst(dur, freq, gain, when) {
-    if (!ctx || muted) return;
-    var t = ctx.currentTime + (when || 0);
-    var len = Math.max(1, Math.floor(ctx.sampleRate * dur));
-    var buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-    var data = buffer.getChannelData(0);
-    for (var i = 0; i < len; i++) {
-      data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    }
-    var src = ctx.createBufferSource();
-    src.buffer = buffer;
-    var filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = freq;
-    var g = ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    src.connect(filter);
-    filter.connect(g);
-    g.connect(master);
-    src.start(t);
-  }
-
-  // A sine thump that slides down in pitch: kicks, slams, the KO boom.
-  function thump(startFreq, endFreq, dur, gain, when) {
-    if (!ctx || muted) return;
-    var t = ctx.currentTime + (when || 0);
-    var osc = ctx.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(startFreq, t);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t + dur);
-    var g = ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    osc.connect(g);
-    g.connect(master);
-    osc.start(t);
-    osc.stop(t + dur + 0.02);
-  }
-
-  // A short square blip: bells, UI clicks, the round-start chime.
-  function blip(freq, dur, gain, when, type) {
-    if (!ctx || muted) return;
-    var t = ctx.currentTime + (when || 0);
-    var osc = ctx.createOscillator();
-    osc.type = type || 'square';
-    osc.frequency.value = freq;
-    var g = ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    osc.connect(g);
-    g.connect(master);
-    osc.start(t);
-    osc.stop(t + dur + 0.02);
-  }
-
-  // A rising whoosh for specials: filtered noise swept upward.
-  function whoosh(dur, gain) {
-    if (!ctx || muted) return;
-    var t = ctx.currentTime;
-    var len = Math.floor(ctx.sampleRate * dur);
-    var buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-    var data = buffer.getChannelData(0);
-    for (var i = 0; i < len; i++) {
-      data[i] = (Math.random() * 2 - 1) * (0.4 + 0.6 * (i / len));
-    }
-    var src = ctx.createBufferSource();
-    src.buffer = buffer;
-    var filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(300, t);
-    filter.frequency.exponentialRampToValueAtTime(3200, t + dur);
-    filter.Q.value = 1.2;
-    var g = ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    src.connect(filter);
-    filter.connect(g);
-    g.connect(master);
-    src.start(t);
-  }
-
-  var Sounds = {
-    punch: function () { noiseBurst(0.07, 900, 0.7); thump(180, 70, 0.09, 0.5); },
-    kick: function () { noiseBurst(0.1, 600, 0.8); thump(140, 50, 0.14, 0.7); },
-    block: function () { noiseBurst(0.05, 3200, 0.45); blip(1900, 0.05, 0.18, 0, 'triangle'); },
-    jump: function () { blip(300, 0.09, 0.12, 0, 'sine'); },
-    special: function () { whoosh(0.28, 0.6); },
-    hit: function () { noiseBurst(0.06, 1200, 0.6); },
-    bell: function () {
-      blip(1180, 0.5, 0.35, 0, 'triangle');
-      blip(1180, 0.5, 0.3, 0.35, 'triangle');
-    },
-    ko: function () {
-      thump(220, 28, 0.7, 0.9);
-      noiseBurst(0.5, 500, 0.7);
-      blip(90, 0.6, 0.3, 0.05, 'sawtooth');
-    },
-    click: function () { blip(700, 0.05, 0.2, 0, 'triangle'); },
-    round: function () { blip(880, 0.12, 0.3, 0, 'triangle'); blip(1320, 0.18, 0.3, 0.12, 'triangle'); }
-  };
-
-  window.Sounds = Sounds;
-  window.AudioToggle = { toggleMute: toggleMute, isMuted: isMuted, unlock: unlock };
-})();
+AudioFX.toggleMute = function () {
+  this.muted = !this.muted;
+  return this.muted;
+};

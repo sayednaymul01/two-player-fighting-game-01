@@ -1,109 +1,81 @@
-// combat.js — what happens when fists meet: strike tests, projectiles,
-// the push-apart that keeps fighters from standing inside each other,
-// and the round clock. Pure numbers in, events out.
+// Neon Ronin — Dojo Clash: what happens when fists meet.
+// Melee strikes test the gap between the fighters during the attack's
+// active frames; specials spawn a travelling projectile (Kaze's Gale Slash)
+// or a ground shockwave (Goro's Quake Slam). Bodies never overlap: a soft
+// push keeps the fighters apart.
+'use strict';
 
-(function () {
-  'use strict';
-
-  var ARENA_LEFT = 70;
-  var ARENA_RIGHT = 1210;
-  var ROUND_TIME = 60; // seconds
-
-  // A special-move projectile: a glowing slash (Kaze) or a ground shockwave (Goro).
-  function Projectile(owner, x, y, dir, kind) {
-    this.owner = owner;
-    this.x = x;
-    this.y = y;
-    this.dir = dir;
-    this.kind = kind; // 'slash' or 'quake'
-    this.vx = dir * (kind === 'quake' ? 7.5 : 9);
-    this.life = 90;   // frames before it fizzles
-    this.damage = kind === 'quake' ? 11 : 9;
-    this.hit = false;
-  }
-
-  Projectile.prototype.update = function () {
-    this.x += this.vx;
-    this.life--;
+function makeProjectile(owner, kind, x, y, dir) {
+  return {
+    owner,
+    kind, // 'blade' flies straight; 'wave' hugs the ground
+    x,
+    y,
+    dir,
+    vx: kind === 'blade' ? 9 : 7,
+    damage: MOVES.special.damage,
+    push: MOVES.special.push,
+    dead: false,
   };
+}
 
-  Projectile.prototype.isGone = function () {
-    return this.life <= 0 || this.x < 20 || this.x > 1260 || this.hit;
-  };
+/** Launch the fighter's special the moment its active frames begin. */
+function combatLaunchSpecial(f, projectiles) {
+  const y = f.def.specialKind === 'blade' ? f.y - 96 : CFG.groundY - 26;
+  const x = f.x + f.facing * (f.def.width / 2 + 14);
+  projectiles.push(makeProjectile(f, f.def.specialKind, x, y, f.facing));
+  AudioFX.play('special');
+}
 
-  // Test one fighter's strike against the other. Returns the move that
-  // landed, or null. The strike edge must pass the foe's body box.
-  function testStrike(att, def) {
-    var edge = att.strikeEdge();
-    if (!edge || att.attackHit) return null;
-    var box = def.bodyBox();
-    var tip = edge.x;
-    var inRange = att.facing === 1
-      ? (tip >= box.left - 6 && att.x + att.width / 2 <= box.right + 10)
-      : (tip <= box.right + 6 && att.x - att.width / 2 >= box.left - 10);
-    if (!inRange) return null;
-    // The strike must also overlap vertically: no hitting a jumper's feet
-    // from the ground unless the foe is low, and no hitting high while crouched.
-    var attTop = att.y - att.height;
-    var vertical = edge.kind === 'kick' ? (attTop < box.bottom - 20) : true;
-    if (!vertical) return null;
-    att.attackHit = true;
-    return edge.move;
-  }
+/** Test one live melee strike against the foe; returns the hit-stop frames. */
+function combatMelee(attacker, foe, onHit) {
+  if (!fighterAttackLive(attacker)) return 0;
+  const move = MOVES[attacker.attack];
+  if (attacker.attack === 'special') return 0;
+  const gap = Math.abs(foe.x - attacker.x) - (attacker.def.width + foe.def.width) / 2;
+  const reach = Math.sign(foe.x - attacker.x) === attacker.facing;
+  const vertical = Math.abs(foe.y - attacker.y) < 120;
+  if (!reach || !vertical || gap > move.range) return 0;
+  attacker.attackHit = true;
+  attacker.meter = Math.min(CFG.maxMeter, attacker.meter + move.meter);
+  const blocked = foe.blocking && foe.onGround;
+  fighterTakeHit(foe, move, attacker.x);
+  AudioFX.play(blocked ? 'block' : (attacker.attack === 'kick' ? 'kick' : 'punch'));
+  if (onHit) onHit(foe.x, foe.y - 90, blocked);
+  return move.stop;
+}
 
-  // Keep two fighters from overlapping: push the lighter one, or both.
-  function separate(a, b) {
-    var minGap = (a.width + b.width) / 2 - 4;
-    var dx = b.x - a.x;
-    var overlap = minGap - Math.abs(dx);
-    if (overlap <= 0) return;
-    var push = overlap / 2;
-    if (dx >= 0) {
-      a.x -= push;
-      b.x += push;
-    } else {
-      a.x += push;
-      b.x -= push;
+/** Move projectiles, test them against the foe, drop the spent ones. */
+function combatProjectiles(projectiles, fighters, onHit) {
+  let stop = 0;
+  for (const p of projectiles) {
+    p.x += p.vx * p.dir;
+    if (p.x < CFG.floorLeft - 40 || p.x > CFG.floorRight + 40) { p.dead = true; continue; }
+    for (const f of fighters) {
+      if (f === p.owner || f.state === 'ko') continue;
+      const dx = Math.abs(f.x - p.x);
+      const dy = Math.abs((f.y - f.def.height / 2) - p.y);
+      if (dx < f.def.width / 2 + 22 && dy < f.def.height / 2 + 30) {
+        p.dead = true;
+        const blocked = f.blocking && f.onGround;
+        fighterTakeHit(f, MOVES.special, p.owner.x);
+        AudioFX.play(blocked ? 'block' : 'hit');
+        if (onHit) onHit(f.x, f.y - 90, blocked);
+        stop = Math.max(stop, MOVES.special.stop);
+      }
     }
   }
+  return { projectiles: projectiles.filter((p) => !p.dead), stop };
+}
 
-  function clampArena(f) {
-    if (f.x < ARENA_LEFT + f.width / 2) {
-      f.x = ARENA_LEFT + f.width / 2;
-      if (f.vx < 0) f.vx = 0;
-    }
-    if (f.x > ARENA_RIGHT - f.width / 2) {
-      f.x = ARENA_RIGHT - f.width / 2;
-      if (f.vx > 0) f.vx = 0;
-    }
-  }
-
-  // The round clock: counts down once per second, fires 'timeup' at zero.
-  function RoundClock() {
-    this.framesLeft = ROUND_TIME * 60;
-    this.secondsLeft = ROUND_TIME;
-  }
-
-  RoundClock.prototype.tick = function () {
-    if (this.framesLeft <= 0) return false;
-    this.framesLeft--;
-    this.secondsLeft = Math.ceil(this.framesLeft / 60);
-    return this.framesLeft > 0;
-  };
-
-  RoundClock.prototype.reset = function () {
-    this.framesLeft = ROUND_TIME * 60;
-    this.secondsLeft = ROUND_TIME;
-  };
-
-  window.Combat = {
-    Projectile: Projectile,
-    testStrike: testStrike,
-    separate: separate,
-    clampArena: clampArena,
-    RoundClock: RoundClock,
-    ROUND_TIME: ROUND_TIME,
-    ARENA_LEFT: ARENA_LEFT,
-    ARENA_RIGHT: ARENA_RIGHT
-  };
-})();
+/** Keep the two bodies from overlapping, unless one of them is down. */
+function combatSeparate(a, b) {
+  if (a.state === 'ko' || b.state === 'ko') return;
+  const min = (a.def.width + b.def.width) / 2 - 6;
+  const gap = b.x - a.x;
+  if (Math.abs(gap) >= min) return;
+  const push = (min - Math.abs(gap)) / 2;
+  const dir = gap >= 0 ? 1 : -1;
+  a.x -= push * dir;
+  b.x += push * dir;
+}
